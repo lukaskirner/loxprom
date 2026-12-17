@@ -6,19 +6,21 @@ use std::fmt::Write;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::protocol::{TextEvent, ValueEvent};
+use crate::protocol::ValueEvent;
 use crate::structure::{StateMeta, Structure};
 
 #[derive(Default)]
 struct Inner {
     structure: Structure,
     values: HashMap<String, f64>,
-    texts: HashMap<String, String>,
     connected: bool,
     last_event: Option<f64>,
     reconnects: u64,
     auth_failures: u64,
     skipped: u64,
+    received: u64,
+    subscription_failures: u64,
+    reload_failures: u64,
 }
 
 #[derive(Default)]
@@ -43,27 +45,15 @@ impl Store {
     pub fn set_structure(&self, s: Structure) {
         let mut g = self.lock();
         g.values.retain(|u, _| s.states.contains_key(u));
-        g.texts.retain(|u, _| s.states.contains_key(u));
         g.structure = s;
     }
 
     pub fn apply_values(&self, events: Vec<ValueEvent>) {
         let mut g = self.lock();
+        g.received += events.len() as u64;
         for e in events {
             if g.structure.states.contains_key(&e.uuid) {
                 g.values.insert(e.uuid, e.value);
-                g.last_event = Some(now());
-            } else {
-                g.skipped += 1;
-            }
-        }
-    }
-
-    pub fn apply_texts(&self, events: Vec<TextEvent>) {
-        let mut g = self.lock();
-        for e in events {
-            if g.structure.states.contains_key(&e.uuid) {
-                g.texts.insert(e.uuid, e.text);
                 g.last_event = Some(now());
             } else {
                 g.skipped += 1;
@@ -83,6 +73,13 @@ impl Store {
         self.lock().auth_failures += 1;
     }
 
+    pub fn inc_subscription_failures(&self) {
+        self.lock().subscription_failures += 1;
+    }
+    pub fn inc_reload_failures(&self) {
+        self.lock().reload_failures += 1;
+    }
+
     pub fn render(&self) -> String {
         let g = self.lock();
         let mut out = String::new();
@@ -91,10 +88,10 @@ impl Store {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}");
         };
         metric(&mut out, "loxone_connected", "gauge",
-            "1 if the WebSocket to the Miniserver is up and authenticated, else 0.",
+            "1 if the WebSocket to the Miniserver is authenticated and subscribed, else 0.",
             (g.connected as u8).to_string());
         metric(&mut out, "loxone_last_event_timestamp_seconds", "gauge",
-            "Unix time of the last value or text event received (0 if none yet).",
+            "Unix time of the last mapped numeric event received (0 if none yet).",
             fmt_f64(g.last_event.unwrap_or(0.0)));
         metric(&mut out, "loxone_reconnects_total", "counter",
             "Number of times the Miniserver connection ended and was retried.",
@@ -105,36 +102,33 @@ impl Store {
             "Events dropped because their UUID is not in the structure file.",
             g.skipped.to_string());
         metric(&mut out, "loxone_structure_last_modified_timestamp_seconds", "gauge",
-            "lastModified of the loaded Loxone config (Miniserver local time read as UTC).",
+            "lastModified of the loaded Loxone config (Miniserver configured local time).",
             fmt_f64(g.structure.last_modified_epoch.unwrap_or(0.0)));
+        metric(&mut out, "loxone_events_received_total", "counter",
+            "Numeric events received, including unmapped states.",
+            g.received.to_string(),);
+        metric(&mut out, "loxone_structure_states", "gauge",
+            "Distinct state UUIDs mapped by the loaded configuration.",
+            g.structure.states.len().to_string());
+        metric(&mut out, "loxone_subscription_failures_total", "counter",
+            "Failed status subscriptions.",
+            g.subscription_failures.to_string());
+        metric(&mut out, "loxone_structure_reload_failures_total", "counter",
+            "Failed configuration checks and reloads.",
+            g.reload_failures.to_string());
 
         // One metric family per normalized control name; HELP/TYPE once per family.
         let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for uuid in sorted_keys(&g.values) {
-            if let Some(m) = g.structure.states.get(&uuid) {
+            for m in &g.structure.states[&uuid] {
                 values
                     .entry(format!("loxone_value_{}", m.name))
                     .or_default()
                     .push(format!("{{{}}} {}", labels(m), fmt_f64(g.values[&uuid])));
             }
         }
-        let mut texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for uuid in sorted_keys(&g.texts) {
-            if let Some(m) = g.structure.states.get(&uuid) {
-                texts
-                    .entry(format!("loxone_text_{}_info", m.name))
-                    .or_default()
-                    .push(format!("{{{},text=\"{}\"}} 1", labels(m), escape(&g.texts[&uuid])));
-            }
-        }
         for (name, lines) in &values {
             let _ = writeln!(out, "# HELP {name} Current numeric value of a Miniserver control state.\n# TYPE {name} gauge");
-            for l in lines {
-                let _ = writeln!(out, "{name}{l}");
-            }
-        }
-        for (name, lines) in &texts {
-            let _ = writeln!(out, "# HELP {name} Current text of a Miniserver control state, carried in the text label.\n# TYPE {name} gauge");
             for l in lines {
                 let _ = writeln!(out, "{name}{l}");
             }
@@ -186,31 +180,44 @@ mod tests {
     fn store() -> Store {
         let s = Store::new();
         let mut st = Structure::default();
-        st.states.insert("u1".into(), StateMeta {
+        st.states.insert("u1".into(), vec![StateMeta {
             control: "Living Room".into(), name: "living_room".into(), state: "temp".into(), room: "R\"x".into(),
             category: "C".into(), ctype: "T".into(),
-        });
-        st.states.insert("u2".into(), StateMeta {
-            control: "Door".into(), name: "door".into(), state: "text".into(), room: "".into(), category: "".into(), ctype: "".into(),
-        });
+        }]);
         s.set_structure(st);
         s
     }
 
     #[test]
-    fn renders_values_texts_and_health() {
+    fn renders_values_and_health() {
         let s = store();
         s.apply_values(vec![
             ValueEvent { uuid: "u1".into(), value: 21.5 },
             ValueEvent { uuid: "nope".into(), value: 1.0 },
         ]);
-        s.apply_texts(vec![TextEvent { uuid: "u2".into(), text: "a\"b\\c\nd".into() }]);
         s.set_connected(true);
         let out = s.render();
+        if let Some(tool) = std::env::var_os("PROMTOOL") {
+            use std::{
+                io::Write,
+                process::{Command, Stdio},
+            };
+            let mut child = Command::new(tool)
+                .args(["check", "metrics"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(out.as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+        }
         assert!(out.contains("loxone_connected 1\n"));
         assert!(out.contains("loxone_skipped_events_total 1\n"));
         assert!(out.contains(r#"loxone_value_living_room{state="temp",room="R\"x",category="C",type="T"} 21.5"#));
-        assert!(out.contains(r#"loxone_text_door_info{state="text",room="",category="",type="",text="a\"b\\c\nd"} 1"#));
         assert!(!out.contains("uuid=") && !out.contains("control="));
         assert_eq!(out.matches("# TYPE loxone_value_living_room gauge").count(), 1);
         assert!(!out.contains("loxone_last_event_timestamp_seconds 0\n"));
@@ -232,10 +239,10 @@ mod tests {
         let s = Store::new();
         let mut st = Structure::default();
         for (u, room) in [("u1", "Kitchen"), ("u2", "Bath")] {
-            st.states.insert(u.into(), StateMeta {
+            st.states.insert(u.into(), vec![StateMeta {
                 control: "Temp".into(), name: "temp".into(), state: "actual".into(),
                 room: room.into(), category: "".into(), ctype: "".into(),
-            });
+            }]);
         }
         s.set_structure(st);
         s.apply_values(vec![
@@ -254,5 +261,47 @@ mod tests {
         assert_eq!(fmt_f64(f64::INFINITY), "+Inf");
         assert_eq!(fmt_f64(f64::NEG_INFINITY), "-Inf");
         assert_eq!(fmt_f64(3.0), "3");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn scrape_shared_numeric_state() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let store = std::sync::Arc::new(Store::new());
+    store.set_structure(crate::structure::parse(br#"{"controls":{"a":{"name":"One","states":{"x":"u"}},"b":{"name":"Two","states":{"x":"u"}}}}"#,chrono_tz::UTC).unwrap());
+    store.apply_values(vec![ValueEvent {
+        uuid: "u".into(),
+        value: 42.0,
+    }]);
+    let response = crate::http::router(store)
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain; version=0.0.4")
+    );
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for needle in [
+        "loxone_value_one{",
+        "loxone_value_two{",
+        "loxone_events_received_total 1",
+        "loxone_structure_states 1",
+    ] {
+        assert!(body.contains(needle));
     }
 }

@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
+use chrono::{NaiveDateTime, TimeZone};
+use chrono_tz::Tz;
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,15 +21,15 @@ pub struct StateMeta {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Structure {
-    pub states: HashMap<String, StateMeta>,
+    pub states: HashMap<String, Vec<StateMeta>>,
     /// The `lastModified` string, e.g. `2024-05-02 10:33:07`. Also what
     /// `jdev/sps/LoxAPPversion3` returns, so it doubles as the change marker.
     pub version: Option<String>,
-    /// `version` as epoch seconds (the Miniserver's local time read as UTC).
+    /// `version` as epoch seconds (the Miniserver's configured local time).
     pub last_modified_epoch: Option<f64>,
 }
 
-pub fn parse(json: &[u8]) -> Result<Structure> {
+pub fn parse(json: &[u8], timezone: Tz) -> Result<Structure> {
     let body = json.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(json);
     let root: Value = serde_json::from_slice(body).with_context(|| {
         let n = body.len().min(48);
@@ -52,16 +54,21 @@ pub fn parse(json: &[u8]) -> Result<Structure> {
     let rooms = names("rooms");
     let cats = names("cats");
 
-    let mut raw = HashMap::new();
-    if let Some(controls) = root.get("controls").and_then(Value::as_object) {
-        for control in controls.values() {
-            collect_control(control, None, &rooms, &cats, &mut raw);
-        }
+    let mut raw = Vec::new();
+    let controls = root
+        .get("controls")
+        .and_then(Value::as_object)
+        .context("missing or invalid controls object")?;
+    if controls.is_empty() {
+        tracing::warn!("empty controls object; check Miniserver user permissions");
+    }
+    for control in controls.values() {
+        collect_control(control, None, &rooms, &cats, &mut raw);
     }
     let states = assign_names(raw);
 
     let version = root.get("lastModified").and_then(Value::as_str).map(str::to_string);
-    let last_modified_epoch = version.as_deref().and_then(parse_timestamp);
+    let last_modified_epoch = version.as_deref().and_then(|v| parse_timestamp(v, timezone));
     Ok(Structure { states, version, last_modified_epoch })
 }
 
@@ -92,7 +99,7 @@ fn collect_control(
     parent: Option<(&str, &str, &str)>,
     rooms: &HashMap<String, String>,
     cats: &HashMap<String, String>,
-    out: &mut HashMap<String, StateMeta>,
+    out: &mut Vec<(String, StateMeta)>,
 ) {
     let own_name = control.get("name").and_then(Value::as_str).unwrap_or("");
     let lookup = |field: &str, map: &HashMap<String, String>| {
@@ -125,10 +132,10 @@ fn collect_state(
     room: &str,
     category: &str,
     ctype: &str,
-    out: &mut HashMap<String, StateMeta>,
+    out: &mut Vec<(String, StateMeta)>,
 ) {
     let mut add = |uuid: &str, state: String| {
-        out.insert(
+        out.push((
             uuid.to_string(),
             StateMeta {
                 control: control.to_string(),
@@ -138,7 +145,7 @@ fn collect_state(
                 category: category.to_string(),
                 ctype: ctype.to_string(),
             },
-        );
+        ));
     };
     match v {
         Value::String(u) => add(u, label.to_string()),
@@ -206,8 +213,7 @@ pub fn normalize(name: &str) -> String {
 /// Skip states whose control name normalizes to nothing and make every series unique:
 /// when two states would render with identical labels under the same metric name, later
 /// ones (ordered by UUID, so the result is stable) get `_2`, `_3`, ... appended.
-fn assign_names(raw: HashMap<String, StateMeta>) -> HashMap<String, StateMeta> {
-    let mut entries: Vec<(String, StateMeta)> = raw.into_iter().collect();
+fn assign_names(mut entries: Vec<(String, StateMeta)>) -> HashMap<String, Vec<StateMeta>> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut taken: HashSet<(String, String, String, String, String)> = HashSet::new();
     let mut out = HashMap::new();
@@ -230,34 +236,46 @@ fn assign_names(raw: HashMap<String, StateMeta>) -> HashMap<String, StateMeta> {
             m.name = unique;
         }
         taken.insert(key(&m.name));
-        out.insert(uuid, m);
+        out.entry(uuid).or_insert_with(Vec::new).push(m);
     }
     out
 }
 
-/// Parse `YYYY-MM-DD HH:MM:SS` as seconds since the Unix epoch (UTC).
-pub fn parse_timestamp(s: &str) -> Option<f64> {
-    let (date, time) = s.trim().split_once(' ')?;
-    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
-    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
-    let mut t = time.split(':').map(|p| p.parse::<i64>().ok());
-    let (hh, mm, ss) = (t.next()??, t.next()??, t.next()??);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
-        return None;
+fn parse_timestamp(s: &str, timezone: Tz) -> Option<f64> {
+    let time = NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    match timezone.from_local_datetime(&time).single() {
+        Some(t) => Some(t.timestamp() as f64),
+        None => {
+            tracing::warn!("ambiguous or nonexistent configuration time {s} in {timezone}");
+            None
+        }
     }
-    // days-from-civil (Howard Hinnant)
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    Some((days * 86400 + hh * 3600 + mm * 60 + ss) as f64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse(bytes: &[u8]) -> Result<Structure> {
+        super::parse(bytes, chrono_tz::UTC)
+    }
+    fn parse_timestamp(s: &str) -> Option<f64> {
+        super::parse_timestamp(s, chrono_tz::UTC)
+    }
+
+    #[test]
+    fn vienna_dst() {
+        let local = |s| super::parse_timestamp(s, chrono_tz::Europe::Vienna);
+        assert_eq!(
+            local("2024-07-01 02:00:00"),
+            parse_timestamp("2024-07-01 00:00:00")
+        );
+        assert_eq!(
+            local("2024-01-01 01:00:00"),
+            parse_timestamp("2024-01-01 00:00:00")
+        );
+        assert_eq!(local("2024-03-31 02:30:00"), None);
+        assert_eq!(local("2024-10-27 02:30:00"), None);
+    }
 
     const SAMPLE: &str = r#"{
       "lastModified": "2024-05-02 10:33:07",
@@ -278,17 +296,17 @@ mod tests {
     fn flattens_states_with_labels() {
         let s = parse(SAMPLE.as_bytes()).unwrap();
         assert_eq!(s.states.len(), 5);
-        let t = &s.states["aaaaaaaa-0000-0000-0000000000000001"];
+        let t = &s.states["aaaaaaaa-0000-0000-0000000000000001"][0];
         assert_eq!(
             (t.control.as_str(), t.state.as_str(), t.room.as_str(), t.category.as_str(), t.ctype.as_str()),
             ("Thermostat", "tempActual", "Kitchen", "Climate", "IRoomControllerV2")
         );
         assert_eq!(t.name, "thermostat");
-        assert_eq!(s.states["aaaaaaaa-0000-0000-0000000000000005"].name, "thermostat_heat");
-        assert_eq!(s.states["aaaaaaaa-0000-0000-0000000000000002"].state, "multi[0]");
-        assert_eq!(s.states["aaaaaaaa-0000-0000-0000000000000003"].state, "multi[1]");
-        assert_eq!(s.states["aaaaaaaa-0000-0000-0000000000000004"].state, "single");
-        let sub = &s.states["aaaaaaaa-0000-0000-0000000000000005"];
+        assert_eq!(s.states["aaaaaaaa-0000-0000-0000000000000005"][0].name, "thermostat_heat");
+        assert_eq!(s.states["aaaaaaaa-0000-0000-0000000000000002"][0].state, "multi[0]");
+        assert_eq!(s.states["aaaaaaaa-0000-0000-0000000000000003"][0].state, "multi[1]");
+        assert_eq!(s.states["aaaaaaaa-0000-0000-0000000000000004"][0].state, "single");
+        let sub = &s.states["aaaaaaaa-0000-0000-0000000000000005"][0];
         assert_eq!((sub.control.as_str(), sub.room.as_str(), sub.ctype.as_str()), ("Thermostat / Heat", "Kitchen", "Switch"));
         assert_eq!(s.version.as_deref(), Some("2024-05-02 10:33:07"));
     }
@@ -317,7 +335,7 @@ mod tests {
           "e":{"name":"---","type":"Switch","room":"r","states":{"active":"00000001-0000-0000-0000000000000005"}}
         }}"#;
         let s = parse(json.as_bytes()).unwrap();
-        let name = |n: u8| s.states.get(&format!("00000001-0000-0000-000000000000000{n}")).map(|m| m.name.as_str());
+        let name = |n: u8| s.states.get(&format!("00000001-0000-0000-000000000000000{n}")).map(|m| m[0].name.as_str());
         assert_eq!(name(1), Some("licht"));
         assert_eq!(name(2), Some("licht_2"));
         assert_eq!(name(3), Some("licht_3"));
@@ -347,7 +365,9 @@ mod tests {
 
     #[test]
     fn tolerates_missing_sections() {
-        let s = parse(b"{}").unwrap();
+        assert!(parse(b"{}").is_err());
+        assert!(parse(br#"{"controls":[]}"#).is_err());
+        let s = parse(br#"{"controls":{}}"#).unwrap();
         assert!(s.states.is_empty() && s.version.is_none());
         assert!(parse(b"nope").is_err());
     }

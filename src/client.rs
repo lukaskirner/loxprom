@@ -3,7 +3,8 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::{Instant, sleep_until};
 
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -215,14 +216,16 @@ fn describe(m: &Incoming) -> String {
         Incoming::Text(t) => format!("text {:?}", t.chars().take(120).collect::<String>()),
         Incoming::File(f) => format!("file of {} bytes", f.len()),
         Incoming::Values(v) => format!("{} value events", v.len()),
-        Incoming::Texts(t) => format!("{} text events", t.len()),
         other => format!("{other:?}"),
     }
 }
 
 async fn send<S: AsyncRead + AsyncWrite + Unpin>(tx: &mut Tx<S>, cmd: &str) -> Result<()> {
     debug!("-> {}", if cmd.starts_with("jdev/sys/getjwt") { "jdev/sys/getjwt/…" } else { cmd });
-    tx.send(Message::text(cmd)).await.context("send")
+    timeout(STEP_TIMEOUT, tx.send(Message::text(cmd)))
+        .await
+        .context("WebSocket write timed out")?
+        .context("send")
 }
 
 async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(rx: &mut Rx<S>, tx: &mut Tx<S>, cfg: &Config) -> Result<()> {
@@ -244,6 +247,48 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(rx: &mut Rx<S>, tx: &mu
     Ok(())
 }
 
+async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
+    rx: &mut Rx<S>,
+    tx: &mut Tx<S>,
+    store: &Store,
+) -> Result<()> {
+    store.set_connected(false);
+    let result = timeout(STEP_TIMEOUT, async {
+        send(tx, "jdev/sps/enablebinstatusupdate").await?;
+        loop {
+            match rx.recv().await? {
+                Incoming::Values(v) => store.apply_values(v),
+                Incoming::OutOfService => bail!("miniserver reports out-of-service"),
+                Incoming::Text(t) => {
+                    if let Ok(r) = auth::parse_ll(&t)
+                        && r.control.ends_with("/enablebinstatusupdate")
+                    {
+                        if r.code != 200 {
+                            bail!("subscription rejected with code {}", r.code);
+                        }
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .context("subscription timed out")
+    .and_then(|r| r);
+    if result.is_ok() {
+        store.set_connected(true);
+    } else {
+        store.inc_subscription_failures();
+    }
+    result
+}
+
+enum Pending {
+    Version,
+    File(String),
+}
+
 /// Drive one connection until it fails. Always returns an error.
 pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     ws: WebSocketStream<S>,
@@ -260,13 +305,12 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
 
     send(&mut tx, "data/LoxAPP3.json").await?;
     let raw = timeout(STEP_TIMEOUT, rx.file()).await.context("structure download timed out")??;
-    let loaded = structure::parse(&raw)?;
+    let loaded = structure::parse(&raw, cfg.timezone)?;
     info!("loaded structure: {} states ({} bytes)", loaded.states.len(), raw.len());
     let mut known_version = loaded.version.clone();
     store.set_structure(loaded);
 
-    send(&mut tx, "jdev/sps/enablebinstatusupdate").await?;
-    store.set_connected(true);
+    subscribe(&mut rx, &mut tx, store).await?;
     *established = true;
 
     let mut keepalive = interval(timings.keepalive);
@@ -274,38 +318,57 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     keepalive.tick().await;
     poll.tick().await;
     let mut last_rx = Instant::now();
-
+    let mut pending = None;
+    let mut deadline = Instant::now();
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 last_rx = Instant::now();
                 match msg? {
                     Incoming::Values(v) => store.apply_values(v),
-                    Incoming::Texts(t) => store.apply_texts(t),
                     Incoming::OutOfService => bail!("miniserver reports out-of-service"),
-                    Incoming::File(raw) => match structure::parse(&raw) {
-                        Ok(s) => {
-                            info!("structure reloaded: {} states", s.states.len());
-                            known_version = s.version.clone().or(known_version);
-                            store.set_structure(s);
-                            // Ask for a full value dump so new controls are populated.
-                            send(&mut tx, "jdev/sps/enablebinstatusupdate").await?;
+                    Incoming::File(raw) => {
+                        let Some(Pending::File(version)) = &pending else { continue };
+                        match structure::parse(&raw, cfg.timezone) {
+                            Ok(s) => {
+                                info!("structure reloaded: {} states", s.states.len());
+                                known_version = Some(s.version.as_ref().unwrap_or(version).clone());
+                                store.set_structure(s);
+                                subscribe(&mut rx, &mut tx, store).await?;
+                            }
+                            Err(e) => {
+                                store.inc_reload_failures();
+                                warn!("ignoring unparsable structure file: {e:#}");
+                            }
                         }
-                        Err(e) => warn!("ignoring unparsable structure file: {e:#}"),
-                    },
-                    Incoming::Text(t) => {
+                        pending = None;
+                    }
+                    Incoming::Text(t) if matches!(pending, Some(Pending::Version)) => {
                         let Ok(r) = auth::parse_ll(&t) else { continue };
-                        if r.control.contains("LoxAPPversion3") {
-                            let Some(v) = r.value.as_str().map(str::to_string) else { continue };
-                            if known_version.as_deref() != Some(v.as_str()) {
-                                info!("structure changed ({v}); reloading");
-                                known_version = Some(v);
-                                send(&mut tx, "data/LoxAPP3.json").await?;
+                        if !r.control.ends_with("/LoxAPPversion3") { continue; }
+                        pending = None;
+                        match r.value.as_str() {
+                            Some(v) if r.code == 200 && !v.is_empty() => {
+                                if known_version.as_deref() != Some(v) {
+                                    info!("structure changed ({v}); reloading");
+                                    send(&mut tx, "data/LoxAPP3.json").await?;
+                                    pending = Some(Pending::File(v.to_owned()));
+                                    deadline = Instant::now() + STEP_TIMEOUT;
+                                }
+                            }
+                            _ => {
+                                store.inc_reload_failures();
+                                warn!("invalid version response (code {})", r.code);
                             }
                         }
                     }
-                    Incoming::Keepalive | Incoming::Ignored => {}
+                    _ => {}
                 }
+            }
+            _ = sleep_until(deadline), if pending.is_some() => {
+                pending = None;
+                store.inc_reload_failures();
+                warn!("structure check timed out; retrying next poll");
             }
             _ = keepalive.tick() => {
                 if last_rx.elapsed() > timings.idle {
@@ -313,7 +376,11 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 send(&mut tx, "keepalive").await?;
             }
-            _ = poll.tick() => send(&mut tx, "jdev/sps/LoxAPPversion3").await?,
+            _ = poll.tick() => if pending.is_none() {
+                send(&mut tx, "jdev/sps/LoxAPPversion3").await?;
+                pending = Some(Pending::Version);
+                deadline = Instant::now() + STEP_TIMEOUT;
+            },
         }
     }
 }
@@ -347,7 +414,15 @@ mod tests {
     /// A tiny fake Miniserver speaking just enough of the protocol.
     async fn fake_miniserver(listener: TcpListener, password: &'static str, current: Arc<Mutex<(String, String)>>) {
         let (tcp, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        serve_fake(ws, password, current).await;
+    }
+
+    async fn serve_fake<S: AsyncRead + AsyncWrite + Unpin>(
+        mut ws: WebSocketStream<S>,
+        password: &str,
+        current: Arc<Mutex<(String, String)>>,
+    ) {
         let k2 = auth::Key2 { key: hex::decode(KEY).unwrap(), salt: "SALT123".into(), alg: auth::HashAlg::Sha256 };
         while let Some(Ok(msg)) = ws.next().await {
             let Message::Text(cmd) = msg else { continue };
@@ -377,7 +452,17 @@ mod tests {
                 ws.send(Message::binary(txt)).await.unwrap();
             } else if cmd == "jdev/sps/LoxAPPversion3" {
                 let v = current.lock().unwrap().0.clone();
+                if v.is_empty() {
+                    reply_text(&mut ws, r#"{"LL":{"control":"dev/sps/LoxAPPversion3","value":"error","Code":"500"}}"#.into()).await;
+                    continue;
+                }
                 reply_text(&mut ws, format!(r#"{{"LL":{{"control":"dev/sps/LoxAPPversion3","value":"{v}","Code":"200"}}}}"#)).await;
+                // Push a change independently of the subscription snapshot.
+                let vals = encode::value_table(&[(A, 22.5)]);
+                ws.send(Message::binary(encode::header(2, false, vals.len() as u32)))
+                    .await
+                    .unwrap();
+                ws.send(Message::binary(vals)).await.unwrap();
             } else if cmd == "keepalive" {
                 ws.send(Message::binary(encode::header(6, false, 0))).await.unwrap();
             }
@@ -388,6 +473,7 @@ mod tests {
         Config {
             host: "127.0.0.1".into(), port, user: "prom".into(), password: password.into(),
             listen: "127.0.0.1:0".into(), tls_server_name: None, tls_insecure: false, structure_poll_secs: 1,
+            timezone: chrono_tz::UTC,
         }
     }
 
@@ -414,7 +500,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_to_end_values_texts_and_structure_reload() {
+    async fn end_to_end_values_and_structure_reload() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let v1 = structure_json("2024-05-02 10:00:00", "Thermo", &[("temp", A), ("door", B)]);
@@ -430,13 +516,24 @@ mod tests {
             session(ws, &cfg, &s2, FAST, &mut est).await
         });
 
-        let out = wait_for(&store, "text=\"Door open\"").await;
+        let out = wait_for(&store, "} 21.5\n").await;
         assert!(out.contains("loxone_connected 1\n"));
         assert!(out.contains(r#"loxone_value_thermo{state="temp",room="Kitchen",category="",type="Test"} 21.5"#));
-        assert!(out.contains(r#"loxone_text_thermo_info{state="door",room="Kitchen",category="",type="Test",text="Door open"} 1"#));
         assert!(out.contains("loxone_skipped_events_total 1\n"), "uuid C is not in v1:\n{out}");
         assert!(out.contains("loxone_structure_last_modified_timestamp_seconds 1714644000\n"));
 
+        let out = wait_for(&store, "} 22.5\n").await;
+        assert!(!out.contains("loxone_text_") && !out.contains("Door open"));
+        *current.lock().unwrap() = (
+            String::new(),
+            structure_json("error", "Invalid", &[("temp", A)]),
+        );
+        let out = wait_for(&store, "loxone_structure_reload_failures_total 1").await;
+        assert!(out.contains("loxone_value_thermo{"));
+        *current.lock().unwrap() = ("2024-05-02 11:00:00".into(), "{}".into());
+        let retained = wait_for(&store, "loxone_structure_reload_failures_total 2").await;
+        assert!(retained.contains("} 22.5\n"));
+        assert!(retained.contains("loxone_connected 1"));
         // The Loxone config changes: the poll notices, reloads, and re-subscribes.
         let v2 = structure_json("2024-05-02 11:00:00", "Humidity", &[("hum", C)]);
         *current.lock().unwrap() = ("2024-05-02 11:00:00".to_string(), v2);
@@ -487,5 +584,129 @@ mod tests {
         store.set_connected(false); // done by `run`
         let out = store.render();
         assert!(out.contains("loxone_connected 0\n") && out.contains("} 21.5\n"));
+    }
+
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_times_out() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let (mut tx, _) = WebSocketStream::from_raw_socket(client, Role::Client, None)
+            .await
+            .split();
+        assert!(
+            send(&mut tx, "keepalive")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscription_requires_confirmation_and_preserves_early_events() {
+        for code in [None, Some(403), Some(200)] {
+            let (client, server) = tokio::io::duplex(4096);
+            let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let (mut tx, stream) = WebSocketStream::from_raw_socket(client, Role::Client, None)
+                .await
+                .split();
+            let mut rx = Rx {
+                stream,
+                framer: Framer::default(),
+            };
+            let store = Store::new();
+            store.set_structure(
+                structure::parse(
+                    structure_json("2024-05-02 10:00:00", "Air", &[("temp", A)]).as_bytes(),
+                    chrono_tz::UTC,
+                )
+                .unwrap(),
+            );
+            let respond = async {
+                assert_eq!(
+                    peer.next().await.unwrap().unwrap(),
+                    Message::text("jdev/sps/enablebinstatusupdate")
+                );
+                for v in [21.5, 22.0] {
+                    peer.send(Message::binary(encode::header(2, false, 24)))
+                        .await
+                        .unwrap();
+                    peer.send(Message::binary(encode::value_table(&[(A, v)])))
+                        .await
+                        .unwrap();
+                }
+                assert!(store.render().contains("loxone_connected 0"));
+                if let Some(code) = code {
+                    reply_text(&mut peer,serde_json::json!({"LL":{"control":"dev/sps/enablebinstatusupdate","Code":code}}).to_string()).await;
+                }
+            };
+            let (result, ()) = tokio::join!(subscribe(&mut rx, &mut tx, &store), respond);
+            let ok = code == Some(200);
+            assert_eq!(result.is_ok(), ok);
+            let out = store.render();
+            assert!(out.contains("} 22\n"));
+            assert!(out.contains(&format!("loxone_connected {}", u8::from(ok))));
+            assert!(out.contains(&format!(
+                "loxone_subscription_failures_total {}",
+                u8::from(!ok)
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnects_over_tls_after_restart() {
+        use tokio_rustls::{
+            TlsAcceptor,
+            rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
+        };
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let tls = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![key.cert.into()],
+                PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = test_config(listener.local_addr().unwrap().port(), "secret");
+        cfg.tls_insecure = true;
+        let store = Arc::new(Store::new());
+        let task = tokio::spawn(run(Arc::new(cfg), store.clone()));
+        for name in ["Before", "After"] {
+            let (tcp, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let stream = acceptor.accept(tcp).await.unwrap();
+            // Tungstenite fixes the callback error type to an HTTP response.
+            #[expect(clippy::result_large_err)]
+            let ws =
+                tokio_tungstenite::accept_hdr_async(stream, |req: &Request, mut resp: Response| {
+                    assert_eq!(req.uri().path(), "/ws/rfc6455");
+                    assert_eq!(req.headers()["sec-websocket-protocol"], "remotecontrol");
+                    resp.headers_mut()
+                        .insert("sec-websocket-protocol", "remotecontrol".parse().unwrap());
+                    Ok(resp)
+                })
+                .await
+                .unwrap();
+            let version = "2024-05-02 10:00:00";
+            let current = Arc::new(Mutex::new((
+                version.into(),
+                structure_json(version, name, &[("temp", A)]),
+            )));
+            let server = tokio::spawn(serve_fake(ws, "secret", current));
+            let out = wait_for(&store, &format!("loxone_value_{}{{", name.to_lowercase())).await;
+            assert!(out.contains("loxone_connected 1"));
+            server.abort();
+            if name == "Before" {
+                let out = wait_for(&store, "loxone_reconnects_total 1").await;
+                assert!(out.contains("loxone_connected 0") && out.contains("} 21.5\n"));
+            }
+        }
+        task.abort();
     }
 }

@@ -70,12 +70,6 @@ pub struct ValueEvent {
     pub value: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextEvent {
-    pub uuid: String,
-    pub text: String,
-}
-
 /// Value event table: repeated `uuid(16) + f64 LE(8)`.
 pub fn parse_value_events(b: &[u8]) -> Result<Vec<ValueEvent>> {
     if !b.len().is_multiple_of(24) {
@@ -91,29 +85,6 @@ pub fn parse_value_events(b: &[u8]) -> Result<Vec<ValueEvent>> {
         .collect())
 }
 
-/// Text event table: repeated `uuid(16) + icon uuid(16) + len u32 LE + text`,
-/// each entry padded to a multiple of 4 bytes.
-pub fn parse_text_events(b: &[u8]) -> Result<Vec<TextEvent>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < b.len() {
-        if b.len() - pos < 36 {
-            bail!("truncated text event at offset {pos}");
-        }
-        let uuid = format_uuid(&b[pos..pos + 16]);
-        let len = u32::from_le_bytes(b[pos + 32..pos + 36].try_into().unwrap()) as usize;
-        let start = pos + 36;
-        let end = start
-            .checked_add(len)
-            .filter(|e| *e <= b.len())
-            .ok_or_else(|| anyhow::anyhow!("text event at offset {pos} overruns the table"))?;
-        let text = String::from_utf8_lossy(&b[start..end]).into_owned();
-        out.push(TextEvent { uuid, text });
-        pos = start + len.div_ceil(4) * 4;
-    }
-    Ok(out)
-}
-
 /// A complete, decoded message from the Miniserver.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
@@ -122,10 +93,9 @@ pub enum Incoming {
     /// Binary file, e.g. `LoxAPP3.json`.
     File(Vec<u8>),
     Values(Vec<ValueEvent>),
-    Texts(Vec<TextEvent>),
     Keepalive,
     OutOfService,
-    /// Daytimer, weather or unknown tables: received but not exported.
+    /// Text states, daytimer, weather or unknown tables: received but not exported.
     Ignored,
 }
 
@@ -179,10 +149,9 @@ impl Framer {
             Kind::Text => Incoming::Text(String::from_utf8_lossy(payload).into_owned()),
             Kind::BinaryFile => Incoming::File(payload.to_vec()),
             Kind::ValueStates => Incoming::Values(parse_value_events(payload)?),
-            Kind::TextStates => Incoming::Texts(parse_text_events(payload)?),
             Kind::Keepalive => Incoming::Keepalive,
             Kind::OutOfService => Incoming::OutOfService,
-            Kind::DaytimerStates | Kind::Weather | Kind::Unknown(_) => Incoming::Ignored,
+            Kind::TextStates | Kind::DaytimerStates | Kind::Weather | Kind::Unknown(_) => Incoming::Ignored,
         }))
     }
 }
@@ -263,18 +232,14 @@ mod tests {
     }
 
     #[test]
-    fn text_table_parses_with_padding() {
-        let t = text_table(&[(U1, "Door open"), (U2, "ab"), (U1, "")]);
-        let ev = parse_text_events(&t).unwrap();
-        assert_eq!(ev.len(), 3);
-        assert_eq!(ev[0].text, "Door open");
-        assert_eq!(ev[1], TextEvent { uuid: U2.into(), text: "ab".into() });
-        assert_eq!(ev[2].text, "");
-        // Corrupt length must not panic.
-        let mut bad = text_table(&[(U1, "x")]);
-        bad[32] = 0xff;
-        assert!(parse_text_events(&bad).is_err());
-        assert!(parse_text_events(&bad[..20]).is_err());
+    fn framer_skips_text_states_before_numeric_updates() {
+        let mut f = Framer::default();
+        let text = text_table(&[(U1, "Door open")]);
+        assert_eq!(f.push_binary(&header(3, false, text.len() as u32)).unwrap(), None);
+        assert_eq!(f.push_binary(&text).unwrap(), Some(Incoming::Ignored));
+        let values = value_table(&[(U2, 42.0)]);
+        assert_eq!(f.push_binary(&header(2, false, 24)).unwrap(), None);
+        assert!(matches!(f.push_binary(&values).unwrap(), Some(Incoming::Values(_))));
     }
 
     #[test]

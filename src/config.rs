@@ -35,6 +35,10 @@ pub struct Config {
     #[arg(long, env = "LOXONE_TLS_INSECURE")]
     pub tls_insecure: bool,
 
+    /// IANA time zone for Miniserver configuration timestamps.
+    #[arg(long, env = "LOXONE_TIMEZONE", default_value = "UTC")]
+    pub timezone: chrono_tz::Tz,
+
     /// How often to check whether the Loxone config changed, in seconds.
     #[arg(long, env = "LOXONE_STRUCTURE_POLL_SECS", default_value_t = 60,
           value_parser = clap::value_parser!(u64).range(1..))]
