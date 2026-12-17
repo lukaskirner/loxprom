@@ -121,6 +121,9 @@ impl Store {
         let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for uuid in sorted_keys(&g.values) {
             for m in &g.structure.states[&uuid] {
+                if m.state == "error" {
+                    continue;
+                }
                 values
                     .entry(format!("loxone_value_{}", m.name))
                     .or_default()
@@ -253,6 +256,23 @@ mod tests {
         assert_eq!(out.matches("# TYPE loxone_value_temp gauge").count(), 1);
         assert!(out.contains(r#"loxone_value_temp{state="actual",room="Kitchen",category="",type=""} 20"#));
         assert!(out.contains(r#"loxone_value_temp{state="actual",room="Bath",category="",type=""} 22"#));
+    }
+
+    #[test]
+    fn omits_error_state_but_keeps_control_value() {
+        let s = Store::new();
+        let json = br#"{"controls":{"a":{"name":"Elektrische Energie Gestern","type":"InfoOnlyAnalog",
+            "states":{"value":"u1","error":"u2"}}}}"#;
+        s.set_structure(crate::structure::parse(json, chrono_tz::UTC).unwrap());
+        for error in [0.0, 1.0] {
+            s.apply_values(vec![
+                ValueEvent { uuid: "u1".into(), value: 25.0 },
+                ValueEvent { uuid: "u2".into(), value: error },
+            ]);
+            let out = s.render();
+            assert!(out.contains(r#"loxone_value_elektrische_energie_gestern{state="value",room="",category="",type="InfoOnlyAnalog"} 25"#));
+            assert!(!out.contains(r#"state="error""#));
+        }
     }
 
     #[test]

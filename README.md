@@ -40,6 +40,7 @@ Short connections therefore keep slowing down retries even when login succeeds.
 ## Metrics
 
 The exporter derives metric names from control names in `LoxAPP3.json`. It ignores text state updates.
+Numeric states named `error` are omitted from `/metrics` regardless of their value.
 
 - `loxone_value_<control>{state,room,category,type}`: numeric states, plain gauge, no units.
 - Health (alert on these): `loxone_connected`, `loxone_last_event_timestamp_seconds`,
