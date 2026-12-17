@@ -29,6 +29,8 @@ use crate::store::Store;
 use crate::structure;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const STABLE_SESSION: Duration = Duration::from_secs(300);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Loxone locks users out after repeated bad logins, so back off hard on auth errors.
 const AUTH_BACKOFF: Duration = Duration::from_secs(300);
@@ -60,32 +62,43 @@ impl fmt::Display for AuthError {
 }
 impl std::error::Error for AuthError {}
 
+/// Only a sustained subscription clears previous failures. Jitter never compounds.
+fn retry_delay(backoff: &mut Duration, subscribed_for: Duration, auth_failed: bool) -> Duration {
+    if subscribed_for >= STABLE_SESSION {
+        info!("subscription was stable for {}s, resetting reconnect backoff", subscribed_for.as_secs());
+        *backoff = INITIAL_BACKOFF;
+    }
+    let base = *backoff;
+    *backoff = (base * 2).min(MAX_BACKOFF);
+    if auth_failed {
+        return AUTH_BACKOFF;
+    }
+    rand::random_range(base..=(base + base / 5).min(MAX_BACKOFF))
+}
+
 /// Run forever: connect, serve events, reconnect with backoff.
 pub async fn run(cfg: Arc<Config>, store: Arc<Store>) {
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = INITIAL_BACKOFF;
     loop {
-        let mut established = false;
+        let mut subscribed_at = None;
         let result = async {
             let ws = timeout(STEP_TIMEOUT, connect(&cfg)).await.context("connect timed out")??;
-            session(ws, &cfg, &store, Timings::from_config(&cfg), &mut established).await
+            session(ws, &cfg, &store, Timings::from_config(&cfg), &mut subscribed_at).await
         }
         .await;
 
         store.set_connected(false);
         store.inc_reconnects();
         let err = result.expect_err("session only ends with an error");
-        if established {
-            backoff = Duration::from_secs(1);
-        }
-        let wait = if err.downcast_ref::<AuthError>().is_some() {
+        let subscribed_for = subscribed_at.map(|t| t.elapsed()).unwrap_or_default();
+        let auth_failed = err.downcast_ref::<AuthError>().is_some();
+        if auth_failed {
             store.inc_auth_failures();
-            AUTH_BACKOFF
-        } else {
-            backoff
-        };
-        warn!("connection ended: {err:#}; retrying in {}s", wait.as_secs());
+        }
+        let wait = retry_delay(&mut backoff, subscribed_for, auth_failed);
+        warn!("connection ended after {:.1}s subscribed: {err:#}; retrying in {:.3}s",
+            subscribed_for.as_secs_f64(), wait.as_secs_f64());
         tokio::time::sleep(wait).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -295,7 +308,7 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: &Config,
     store: &Store,
     timings: Timings,
-    established: &mut bool,
+    subscribed_at: &mut Option<Instant>,
 ) -> Result<()> {
     let (mut tx, stream) = ws.split();
     let mut rx = Rx { stream, framer: Framer::default() };
@@ -311,7 +324,7 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     store.set_structure(loaded);
 
     subscribe(&mut rx, &mut tx, store).await?;
-    *established = true;
+    *subscribed_at = Some(Instant::now());
 
     let mut keepalive = interval(timings.keepalive);
     let mut poll = interval(timings.poll);
@@ -512,8 +525,8 @@ mod tests {
         let ws = connect_plain(port).await;
         let s2 = store.clone();
         let task = tokio::spawn(async move {
-            let mut est = false;
-            session(ws, &cfg, &s2, FAST, &mut est).await
+            let mut subscribed_at = None;
+            session(ws, &cfg, &s2, FAST, &mut subscribed_at).await
         });
 
         let out = wait_for(&store, "} 21.5\n").await;
@@ -554,10 +567,10 @@ mod tests {
 
         let store = Store::new();
         let cfg = test_config(port, "wrong");
-        let mut est = false;
-        let err = session(connect_plain(port).await, &cfg, &store, FAST, &mut est).await.unwrap_err();
+        let mut subscribed_at = None;
+        let err = session(connect_plain(port).await, &cfg, &store, FAST, &mut subscribed_at).await.unwrap_err();
         assert!(err.downcast_ref::<AuthError>().is_some(), "got {err:#}");
-        assert!(!est);
+        assert!(subscribed_at.is_none());
         assert!(store.render().contains("loxone_connected 0\n"));
     }
 
@@ -574,8 +587,8 @@ mod tests {
         let ws = connect_plain(port).await;
         let s2 = store.clone();
         let task = tokio::spawn(async move {
-            let mut est = false;
-            session(ws, &cfg, &s2, FAST, &mut est).await
+            let mut subscribed_at = None;
+            session(ws, &cfg, &s2, FAST, &mut subscribed_at).await
         });
         wait_for(&store, "} 21.5\n").await;
         server.abort();
@@ -654,6 +667,26 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn failed_and_short_connections_share_backoff_until_stable() {
+        let mut backoff = INITIAL_BACKOFF;
+        for (seconds, base) in [(0, 1), (0, 2), (1, 4), (2, 8), (0, 16), (1, 32), (3, 60), (299, 60), (300, 1), (0, 2)] {
+            let start = Instant::now();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            let wait = retry_delay(&mut backoff, start.elapsed(), false);
+            let min = Duration::from_secs(base);
+            assert!((min..=(min + min / 5).min(Duration::from_secs(60))).contains(&wait));
+        }
+    }
+
+    #[test]
+    fn authentication_backoff_is_fixed() {
+        let mut backoff = INITIAL_BACKOFF;
+        for _ in 0..10 {
+            assert_eq!(retry_delay(&mut backoff, Duration::ZERO, true), Duration::from_secs(300));
+        }
+    }
+
     #[tokio::test]
     async fn reconnects_over_tls_after_restart() {
         use tokio_rustls::{
@@ -675,11 +708,13 @@ mod tests {
         cfg.tls_insecure = true;
         let store = Arc::new(Store::new());
         let task = tokio::spawn(run(Arc::new(cfg), store.clone()));
-        for name in ["Before", "After"] {
+        let mut earliest_retry = Instant::now();
+        for (i, name) in ["Before", "After", "Again"].into_iter().enumerate() {
             let (tcp, _) = timeout(Duration::from_secs(5), listener.accept())
                 .await
                 .unwrap()
                 .unwrap();
+            assert!(Instant::now() >= earliest_retry, "reconnected too soon after {i} drops");
             let stream = acceptor.accept(tcp).await.unwrap();
             // Tungstenite fixes the callback error type to an HTTP response.
             #[expect(clippy::result_large_err)]
@@ -701,6 +736,7 @@ mod tests {
             let server = tokio::spawn(serve_fake(ws, "secret", current));
             let out = wait_for(&store, &format!("loxone_value_{}{{", name.to_lowercase())).await;
             assert!(out.contains("loxone_connected 1"));
+            earliest_retry = Instant::now() + Duration::from_secs(1 << i);
             server.abort();
             if name == "Before" {
                 let out = wait_for(&store, "loxone_reconnects_total 1").await;

@@ -618,6 +618,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "rand",
  "rcgen",
  "serde_json",
  "sha1",
