@@ -32,7 +32,8 @@ a zero timestamp. Invalid zone names prevent startup.
 Use a dedicated read-only Miniserver user. After repeated failed logins Loxone locks the
 user, so the exporter waits 5 minutes after an authentication failure before retrying.
 
-For other connection failures, retries start at one second and double up to 60 seconds.
+For other connection failures, including server errors during login (for example 503 while
+the Miniserver boots), retries start at one second and double up to 60 seconds.
 Each delay includes up to 20% extra random time within that cap. The delay resets after
 five minutes on a single connection, measured from the first confirmed subscription.
 Short connections therefore keep slowing down retries even when login succeeds.

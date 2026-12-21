@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -61,6 +61,13 @@ impl fmt::Display for AuthError {
     }
 }
 impl std::error::Error for AuthError {}
+
+/// Only a rejection (4xx) risks a lockout. Anything else, such as 503 while the
+/// Miniserver boots, is retried with the normal backoff.
+fn login_error(step: &str, code: i64) -> anyhow::Error {
+    let msg = format!("{step} returned code {code}");
+    if (400..500).contains(&code) { AuthError(msg).into() } else { anyhow!("login failed: {msg}") }
+}
 
 /// Only a sustained subscription clears previous failures. Jitter never compounds.
 fn retry_delay(backoff: &mut Duration, subscribed_for: Duration, auth_failed: bool) -> Duration {
@@ -246,7 +253,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(rx: &mut Rx<S>, tx: &mu
     send(tx, &format!("jdev/sys/getkey2/{user}")).await?;
     let r = rx.response("getkey2").await?;
     if r.code != 200 {
-        return Err(AuthError(format!("getkey2 returned code {}", r.code)).into());
+        return Err(login_error("getkey2", r.code));
     }
     let key2 = auth::parse_key2(&r).context("parsing getkey2 response")?;
     let hash = auth::auth_hash(&cfg.user, &cfg.password, &key2);
@@ -255,7 +262,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(rx: &mut Rx<S>, tx: &mu
     send(tx, &format!("jdev/sys/getjwt/{hash}/{user}/2/{client_uuid}/loxprom")).await?;
     let r = rx.response("getjwt").await?;
     if r.code != 200 {
-        return Err(AuthError(format!("getjwt returned code {}", r.code)).into());
+        return Err(login_error("getjwt", r.code));
     }
     Ok(())
 }
@@ -572,6 +579,31 @@ mod tests {
         assert!(err.downcast_ref::<AuthError>().is_some(), "got {err:#}");
         assert!(subscribed_at.is_none());
         assert!(store.render().contains("loxone_connected 0\n"));
+    }
+
+    #[tokio::test]
+    async fn only_rejected_logins_are_auth_errors() {
+        for step in ["getkey2", "getjwt"] {
+            for (code, is_auth) in [(401, true), (403, true), (423, true), (477, true), (500, false), (503, false)] {
+                let (client, server) = tokio::io::duplex(4096);
+                let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+                let ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+                let (cfg, store, mut subscribed_at) = (test_config(0, "secret"), Store::new(), None);
+                let (result, ()) = tokio::join!(session(ws, &cfg, &store, FAST, &mut subscribed_at), async {
+                    if step == "getjwt" {
+                        peer.next().await.unwrap().unwrap();
+                        reply_text(&mut peer, format!(
+                            r#"{{"LL":{{"control":"dev/sys/getkey2/prom","value":{{"key":"{KEY}","salt":"S"}},"Code":"200"}}}}"#
+                        )).await;
+                    }
+                    peer.next().await.unwrap().unwrap();
+                    reply_text(&mut peer, format!(r#"{{"LL":{{"control":"dev/sys/{step}","value":"","Code":"{code}"}}}}"#)).await;
+                });
+                let err = result.unwrap_err();
+                assert!(format!("{err:#}").contains(&format!("{step} returned code {code}")), "{err:#}");
+                assert_eq!(err.downcast_ref::<AuthError>().is_some(), is_auth, "{err:#}");
+            }
+        }
     }
 
     #[tokio::test]
