@@ -39,6 +39,10 @@ Each delay includes up to 20% extra random time within that cap. The delay reset
 five minutes on a single connection, measured from the first confirmed subscription.
 Short connections therefore keep slowing down retries even when login succeeds.
 
+The exporter identifies itself with a client UUID derived from host, port and user, so
+reconnects reuse one registration on the Miniserver. It refreshes its login token at half
+the remaining lifetime, at least daily and at most every 5 minutes.
+
 ## Metrics
 
 The exporter derives metric names from control names in `LoxAPP3.json`. It ignores text state updates.

@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{Instant, sleep_until};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
-use crate::auth::{self, LlResponse};
+use crate::auth::{self, HashAlg, LlResponse, Token};
 use crate::config::Config;
 use crate::protocol::{Framer, Incoming};
 use crate::store::Store;
@@ -35,6 +35,11 @@ const STABLE_SESSION: Duration = Duration::from_secs(300);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Loxone locks users out after repeated bad logins, so back off hard on auth errors.
 const AUTH_BACKOFF: Duration = Duration::from_secs(300);
+/// 2009-01-01T00:00:00Z, the origin of Miniserver token timestamps.
+const LOXONE_EPOCH: i64 = 1_230_768_000;
+/// The lower bound also keeps a wrong clock on either side from causing a refresh storm.
+const MIN_TOKEN_REFRESH: Duration = Duration::from_secs(300);
+const MAX_TOKEN_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timings {
@@ -82,6 +87,17 @@ fn retry_delay(backoff: &mut Duration, subscribed_for: Duration, auth_failed: bo
         return AUTH_BACKOFF;
     }
     rand::random_range(base..=(base + base / 5).min(MAX_BACKOFF))
+}
+
+/// Refresh halfway through the remaining lifetime, at least daily.
+fn refresh_delay(token: &Token, unix_now: i64) -> Duration {
+    let remaining = token.valid_until.saturating_add(LOXONE_EPOCH).saturating_sub(unix_now).max(0);
+    Duration::from_secs(remaining as u64 / 2).clamp(MIN_TOKEN_REFRESH, MAX_TOKEN_REFRESH)
+}
+
+fn next_refresh(token: &Token) -> Instant {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    Instant::now() + refresh_delay(token, now)
 }
 
 /// Run forever: connect, serve events, reconnect with backoff.
@@ -254,14 +270,20 @@ fn describe(m: &Incoming) -> String {
 }
 
 async fn send<S: AsyncRead + AsyncWrite + Unpin>(tx: &mut Tx<S>, cmd: &str) -> Result<()> {
-    debug!("-> {}", if cmd.starts_with("jdev/sys/getjwt") { "jdev/sys/getjwt/…" } else { cmd });
+    let secret = ["jdev/sys/getjwt/", "jdev/sys/refreshjwt/"].into_iter().find(|p| cmd.starts_with(p));
+    debug!("-> {}", secret.map_or(cmd.to_string(), |p| format!("{p}…")));
     timeout(STEP_TIMEOUT, tx.send(Message::text(cmd)))
         .await
         .context("WebSocket write timed out")?
         .context("send")
 }
 
-async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(rx: &mut Rx<S>, tx: &mut Tx<S>, cfg: &Config) -> Result<()> {
+/// Returns the token, if the response held a usable one, and the user's hash algorithm.
+async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
+    rx: &mut Rx<S>,
+    tx: &mut Tx<S>,
+    cfg: &Config,
+) -> Result<(Option<Token>, HashAlg)> {
     let user = auth::encode_segment(&cfg.user);
     send(tx, &format!("jdev/sys/getkey2/{user}")).await?;
     let r = rx.response("getkey2").await?;
@@ -270,14 +292,17 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(rx: &mut Rx<S>, tx: &mu
     }
     let key2 = auth::parse_key2(&r).context("parsing getkey2 response")?;
     let hash = auth::auth_hash(&cfg.user, &cfg.password, &key2);
-    let client_uuid = uuid::Uuid::new_v4();
-    // permission 2 = "web" token; the token is only used for this connection.
+    let client_uuid = auth::client_uuid(&cfg.host, cfg.port, &cfg.user);
+    // permission 2 = "web" token: short-lived, so `session` refreshes it.
     send(tx, &format!("jdev/sys/getjwt/{hash}/{user}/2/{client_uuid}/loxprom")).await?;
     let r = rx.response("getjwt").await?;
     if r.code != 200 {
         return Err(login_error("getjwt", r.code));
     }
-    Ok(())
+    let token = auth::parse_token(&r)
+        .inspect_err(|e| warn!("cannot keep the login token alive: {e:#}"))
+        .ok();
+    Ok((token, key2.alg))
 }
 
 async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
@@ -320,6 +345,8 @@ async fn subscribe<S: AsyncRead + AsyncWrite + Unpin>(
 enum Pending {
     Version,
     File(String),
+    RefreshKey,
+    Refresh,
 }
 
 /// Drive one connection until it fails. Always returns an error.
@@ -333,7 +360,8 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     let (mut tx, stream) = ws.split();
     let mut rx = Rx { stream, framer: Framer::default() };
 
-    timeout(STEP_TIMEOUT, authenticate(&mut rx, &mut tx, cfg)).await.context("authentication timed out")??;
+    let (mut token, hash_alg) =
+        timeout(STEP_TIMEOUT, authenticate(&mut rx, &mut tx, cfg)).await.context("authentication timed out")??;
     info!("authenticated as {}", cfg.user);
 
     send(&mut tx, "data/LoxAPP3.json").await?;
@@ -353,6 +381,7 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     let mut last_rx = Instant::now();
     let mut pending = None;
     let mut deadline = Instant::now();
+    let mut refresh_at = token.as_ref().map_or_else(Instant::now, next_refresh);
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -395,13 +424,54 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                     }
+                    Incoming::Text(t) if matches!(pending, Some(Pending::RefreshKey)) => {
+                        let Ok(r) = auth::parse_ll(&t) else { continue };
+                        if !r.control.ends_with("/getkey") { continue; }
+                        pending = None;
+                        let key = r.value.as_str().filter(|_| r.code == 200).and_then(|k| hex::decode(k).ok());
+                        if let (Some(key), Some(current)) = (key, &token) {
+                            let hash = auth::token_hash(&current.token, &key, hash_alg);
+                            let user = auth::encode_segment(&cfg.user);
+                            send(&mut tx, &format!("jdev/sys/refreshjwt/{hash}/{user}")).await?;
+                            pending = Some(Pending::Refresh);
+                            deadline = Instant::now() + STEP_TIMEOUT;
+                        } else {
+                            refresh_at = Instant::now() + MIN_TOKEN_REFRESH;
+                            warn!("no key for the token refresh (code {}); retrying later", r.code);
+                        }
+                    }
+                    Incoming::Text(t) if matches!(pending, Some(Pending::Refresh)) => {
+                        let Ok(r) = auth::parse_ll(&t) else { continue };
+                        if !r.control.contains("/refreshjwt") { continue; }
+                        pending = None;
+                        let refreshed = if r.code == 200 { auth::parse_token(&r) } else { Err(anyhow!("code {}", r.code)) };
+                        // Never repeat a rejected refresh: it could count as a failed login. The
+                        // session stays usable; if the token expires, reconnecting logs in again.
+                        token = refreshed
+                            .inspect_err(|e| warn!("token refresh failed, not retrying on this connection: {e:#}"))
+                            .ok();
+                        if let Some(t) = &token {
+                            refresh_at = next_refresh(t);
+                            debug!("token refreshed");
+                        }
+                    }
                     _ => {}
                 }
             }
             _ = sleep_until(deadline), if pending.is_some() => {
+                if matches!(pending, Some(Pending::RefreshKey | Pending::Refresh)) {
+                    refresh_at = Instant::now() + MIN_TOKEN_REFRESH;
+                    warn!("token refresh timed out; retrying later");
+                } else {
+                    store.inc_reload_failures();
+                    warn!("structure check timed out; retrying next poll");
+                }
                 pending = None;
-                store.inc_reload_failures();
-                warn!("structure check timed out; retrying next poll");
+            }
+            _ = sleep_until(refresh_at), if pending.is_none() && token.is_some() => {
+                send(&mut tx, "jdev/sys/getkey").await?;
+                pending = Some(Pending::RefreshKey);
+                deadline = Instant::now() + STEP_TIMEOUT;
             }
             _ = keepalive.tick() => {
                 if last_rx.elapsed() > timings.idle {
@@ -743,6 +813,68 @@ mod tests {
             let min = Duration::from_secs(base);
             assert!((min..=(min + min / 5).min(Duration::from_secs(60))).contains(&wait));
         }
+    }
+
+    #[test]
+    fn token_refresh_delay_is_bounded() {
+        let delay = |remaining| refresh_delay(&Token { token: "t".into(), valid_until: remaining }, LOXONE_EPOCH).as_secs();
+        assert_eq!(delay(-10), 300);
+        assert_eq!(delay(60), 300);
+        assert_eq!(delay(7200), 3600);
+        assert_eq!(delay(28 * 86400), 86400);
+    }
+
+    /// Two successful refreshes (the second must use the rotated token), then a rejection,
+    /// which must neither end the session nor be retried.
+    #[tokio::test(start_paused = true)]
+    async fn token_is_refreshed_until_rejected() {
+        let (client, server) = tokio::io::duplex(65536);
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let (cfg, store, mut subscribed_at) = (test_config(0, "secret"), Store::new(), None);
+        let day = Duration::from_secs(86400);
+        let timings = Timings { keepalive: Duration::from_secs(30), poll: day, idle: Duration::from_secs(120) };
+        let ll = |control: &str, value: &str, code: u16| format!(r#"{{"LL":{{"control":"dev/{control}","value":{value},"Code":"{code}"}}}}"#);
+        let mut refreshes = 0;
+        let respond = async {
+            while let Some(Ok(msg)) = peer.next().await {
+                let Message::Text(cmd) = msg else { continue };
+                let reply = if cmd.starts_with("jdev/sys/getkey2/") {
+                    ll("sys/getkey2/prom", &format!(r#"{{"key":"{KEY}","salt":"S","hashAlg":"SHA256"}}"#), 200)
+                } else if let Some(rest) = cmd.strip_prefix("jdev/sys/getjwt/") {
+                    assert_eq!(rest.split('/').nth(3), Some(auth::client_uuid("127.0.0.1", 0, "prom").as_str()));
+                    ll("sys/getjwt", r#"{"token":"token0","validUntil":0}"#, 200)
+                } else if cmd == "data/LoxAPP3.json" {
+                    let body = structure_json("v", "Air", &[("temp", A)]);
+                    peer.send(Message::binary(encode::header(1, false, body.len() as u32))).await.unwrap();
+                    peer.send(Message::text(body)).await.unwrap();
+                    continue;
+                } else if cmd == "jdev/sps/enablebinstatusupdate" {
+                    ll("sps/enablebinstatusupdate", "\"1\"", 200)
+                } else if cmd == "jdev/sys/getkey" {
+                    ll("sys/getkey", &format!("\"{KEY}\""), 200)
+                } else if let Some(rest) = cmd.strip_prefix("jdev/sys/refreshjwt/") {
+                    let expected = auth::token_hash(&format!("token{refreshes}"), &hex::decode(KEY).unwrap(), HashAlg::Sha256);
+                    assert_eq!(rest, format!("{expected}/prom"));
+                    refreshes += 1;
+                    let code = if refreshes < 3 { 200 } else { 401 };
+                    ll("sys/refreshjwt/x/prom", &format!(r#"{{"token":"token{refreshes}","validUntil":0}}"#), code)
+                } else if cmd == "keepalive" {
+                    peer.send(Message::binary(encode::header(6, false, 0))).await.unwrap();
+                    continue;
+                } else {
+                    panic!("unexpected command {cmd}");
+                };
+                reply_text(&mut peer, reply).await;
+            }
+        };
+        tokio::select! {
+            r = session(ws, &cfg, &store, timings, &mut subscribed_at) => panic!("session ended: {r:?}"),
+            () = respond => panic!("peer ended"),
+            () = tokio::time::sleep(day / 2) => {}
+        }
+        assert_eq!(refreshes, 3);
+        assert!(store.render().contains("loxone_connected 1\n"));
     }
 
     #[test]
