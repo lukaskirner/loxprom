@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,6 +18,7 @@ use tokio_rustls::rustls::crypto::{CryptoProvider, ring};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
@@ -169,6 +170,18 @@ impl ServerCertVerifier for NoVerify {
     }
 }
 
+/// The Miniserver reports lockouts through the close code, not a command response.
+fn close_error(frame: Option<&CloseFrame>) -> anyhow::Error {
+    let Some(frame) = frame else { return anyhow!("server closed the connection") };
+    let code = u16::from(frame.code);
+    let meaning = match code {
+        4003 => "blocked after too many failed logins",
+        4006 => "user is disabled",
+        _ => return anyhow!("server closed the connection (code {code}: {:?})", frame.reason.as_str()),
+    };
+    AuthError(format!("{meaning} (close code {code}: {:?})", frame.reason.as_str())).into()
+}
+
 struct Rx<S> {
     stream: SplitStream<WebSocketStream<S>>,
     framer: Framer,
@@ -193,7 +206,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rx<S> {
                         return Ok(i);
                     }
                 }
-                Some(Ok(Message::Close(_))) => bail!("server closed the connection"),
+                Some(Ok(Message::Close(frame))) => return Err(close_error(frame.as_ref())),
                 Some(Ok(_)) => {}
             }
         }
@@ -600,6 +613,27 @@ mod tests {
     }
 
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test(start_paused = true)]
+    async fn lockout_close_codes_are_auth_errors() {
+        for (code, is_auth) in [(Some(4003), true), (Some(4006), true), (Some(4007), false), (Some(1000), false), (None, false)] {
+            let (client, server) = tokio::io::duplex(4096);
+            let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let frame = code.map(|c: u16| CloseFrame { code: c.into(), reason: "why (42)".into() });
+            let (cfg, store, mut subscribed_at) = (test_config(0, "secret"), Store::new(), None);
+            let (result, ()) = tokio::join!(session(ws, &cfg, &store, FAST, &mut subscribed_at), async {
+                peer.next().await.unwrap().unwrap();
+                peer.close(frame).await.unwrap();
+            });
+            let err = result.unwrap_err();
+            assert_eq!(err.downcast_ref::<AuthError>().is_some(), is_auth, "{code:?}: {err:#}");
+            if let Some(code) = code {
+                let msg = format!("{err:#}");
+                assert!(msg.contains(&code.to_string()) && msg.contains("why (42)"), "{msg}");
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stalled_write_times_out() {
