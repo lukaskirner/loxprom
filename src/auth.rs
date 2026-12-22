@@ -6,8 +6,6 @@ use serde_json::Value;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
-use crate::protocol::format_uuid;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashAlg {
     Sha1,
@@ -102,10 +100,16 @@ pub fn token_hash(token: &str, key: &[u8], alg: HashAlg) -> String {
     }
 }
 
-/// Identifies this client to the Miniserver, which expects the same value on every
-/// login. Derived from the configuration because the exporter keeps no state on disk.
-pub fn client_uuid(host: &str, port: u16, user: &str) -> String {
-    format_uuid(&Sha256::digest(format!("loxprom\n{host}\n{port}\n{user}"))[..16])
+/// Accept a UUID in Loxone (8-4-4-16) or standard (8-4-4-4-12) form and return it in the
+/// lowercase Loxone form.
+pub fn parse_client_uuid(s: &str) -> Result<String> {
+    let groups: Vec<&str> = s.split('-').collect();
+    let lengths: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+    let hex = groups.concat().to_ascii_lowercase();
+    if !matches!(lengths[..], [8, 4, 4, 16] | [8, 4, 4, 4, 12]) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("expected a UUID such as ac698236-d3e1-4114-9af52d6616c1b6bf");
+    }
+    Ok(format!("{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..]))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,12 +181,13 @@ mod tests {
     }
 
     #[test]
-    fn client_uuid_is_stable_and_specific() {
-        let id = client_uuid("ms", 443, "prom");
-        assert_eq!(id, client_uuid("ms", 443, "prom"));
-        assert_ne!(id, client_uuid("ms", 443, "other"));
-        assert_ne!(id, client_uuid("ms2", 443, "prom"));
-        assert_eq!(id.split('-').map(str::len).collect::<Vec<_>>(), [8, 4, 4, 16]);
+    fn client_uuid_accepts_both_forms_only() {
+        let lox = "ac698236-d3e1-4114-9af52d6616c1b6bf";
+        assert_eq!(parse_client_uuid(lox).unwrap(), lox);
+        assert_eq!(parse_client_uuid("AC698236-D3E1-4114-9AF5-2D6616C1B6BF").unwrap(), lox);
+        for bad in ["", "loxprom", "ac698236d3e141149af52d6616c1b6bf", "ac698236-d3e1-4114-9af52d6616c1b6b/", "ac698236-d3e1-4114-9af52d6616c1b6é"] {
+            assert!(parse_client_uuid(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

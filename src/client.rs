@@ -292,7 +292,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let key2 = auth::parse_key2(&r).context("parsing getkey2 response")?;
     let hash = auth::auth_hash(&cfg.user, &cfg.password, &key2);
-    let client_uuid = auth::client_uuid(&cfg.host, cfg.port, &cfg.user);
+    let client_uuid = &cfg.client_uuid;
     // permission 2 = "web" token: short-lived, so `session` refreshes it.
     send(tx, &format!("jdev/sys/getjwt/{hash}/{user}/2/{client_uuid}/loxprom")).await?;
     let r = rx.response("getjwt").await?;
@@ -576,7 +576,7 @@ mod tests {
         Config {
             host: "127.0.0.1".into(), port, user: "prom".into(), password: password.into(),
             listen: "127.0.0.1:0".into(), tls_server_name: None, tls_insecure: false, structure_poll_secs: 1,
-            timezone: chrono_tz::UTC,
+            timezone: chrono_tz::UTC, client_uuid: "11111111-2222-3333-4444555566667777".into(),
         }
     }
 
@@ -842,7 +842,7 @@ mod tests {
                 let reply = if cmd.starts_with("jdev/sys/getkey2/") {
                     ll("sys/getkey2/prom", &format!(r#"{{"key":"{KEY}","salt":"S","hashAlg":"SHA256"}}"#), 200)
                 } else if let Some(rest) = cmd.strip_prefix("jdev/sys/getjwt/") {
-                    assert_eq!(rest.split('/').nth(3), Some(auth::client_uuid("127.0.0.1", 0, "prom").as_str()));
+                    assert_eq!(rest.split('/').nth(3), Some(cfg.client_uuid.as_str()));
                     ll("sys/getjwt", r#"{"token":"token0","validUntil":0}"#, 200)
                 } else if cmd == "data/LoxAPP3.json" {
                     let body = structure_json("v", "Air", &[("temp", A)]);
