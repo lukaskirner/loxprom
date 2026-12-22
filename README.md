@@ -23,6 +23,7 @@ loxprom --host 192.168.1.5 --user prometheus \
 | `--tls-insecure` | `LOXONE_TLS_INSECURE` | off (verify certificate) |
 | `--structure-poll-secs` | `LOXONE_STRUCTURE_POLL_SECS` | `60` |
 | `--timezone` | `LOXONE_TIMEZONE` | `UTC` |
+| `--client-uuid` | `LOXONE_CLIENT_UUID` | `ac698236-d3e1-4114-9af52d6616c1b6bf` |
 
 Set the IANA time zone to match the Miniserver, for example `Europe/Vienna`.
 This affects only the conversion of configuration modification times to Unix seconds.
@@ -38,6 +39,13 @@ the Miniserver boots), retries start at one second and double up to 60 seconds.
 Each delay includes up to 20% extra random time within that cap. The delay resets after
 five minutes on a single connection, measured from the first confirmed subscription.
 Short connections therefore keep slowing down retries even when login succeeds.
+
+The exporter sends the same client UUID on every login so the Miniserver can recognise it.
+Set `LOXONE_CLIENT_UUID` to a different UUID for each exporter if several connect to the
+same Miniserver.
+
+It refreshes its login token at half the remaining lifetime, at least daily and at most
+every 5 minutes.
 
 ## Metrics
 

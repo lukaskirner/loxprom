@@ -84,6 +84,49 @@ pub fn auth_hash(user: &str, password: &str, k: &Key2) -> String {
     }
 }
 
+/// `HMAC(key, token)`, hex-encoded: authorises token commands such as `refreshjwt`.
+pub fn token_hash(token: &str, key: &[u8], alg: HashAlg) -> String {
+    match alg {
+        HashAlg::Sha1 => {
+            let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("hmac accepts any key length");
+            mac.update(token.as_bytes());
+            hex::encode(mac.finalize().into_bytes())
+        }
+        HashAlg::Sha256 => {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
+            mac.update(token.as_bytes());
+            hex::encode(mac.finalize().into_bytes())
+        }
+    }
+}
+
+/// Accept a UUID in Loxone (8-4-4-16) or standard (8-4-4-4-12) form and return it in the
+/// lowercase Loxone form.
+pub fn parse_client_uuid(s: &str) -> Result<String> {
+    let groups: Vec<&str> = s.split('-').collect();
+    let lengths: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+    let hex = groups.concat().to_ascii_lowercase();
+    if !matches!(lengths[..], [8, 4, 4, 16] | [8, 4, 4, 4, 12]) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("expected a UUID such as ac698236-d3e1-4114-9af52d6616c1b6bf");
+    }
+    Ok(format!("{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..]))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub token: String,
+    /// Expiry in seconds since 2009-01-01 UTC.
+    pub valid_until: i64,
+}
+
+/// Parse the value of a `getjwt` or `refreshjwt` response.
+pub fn parse_token(resp: &LlResponse) -> Result<Token> {
+    let v = resp.value_object()?;
+    let token = v.get("token").and_then(Value::as_str).filter(|t| !t.is_empty()).context("missing token")?;
+    let valid_until = v.get("validUntil").and_then(Value::as_i64).context("missing validUntil")?;
+    Ok(Token { token: token.to_string(), valid_until })
+}
+
 /// Percent-encode a path segment of a Loxone command.
 pub fn encode_segment(s: &str) -> String {
     let mut out = String::new();
@@ -128,6 +171,32 @@ mod tests {
         let k1 = Key2 { key, salt: "SALT123".into(), alg: HashAlg::Sha1 };
         assert_eq!(auth_hash("prom", "secret", &k256), "bdcbec11ca74db12ae1433f4072f3cb94718e130f7a97868f5fd95abcabba9d7");
         assert_eq!(auth_hash("prom", "secret", &k1), "477801eecd4d9247a2cf04df316a6c7f0eb60dae");
+    }
+
+    #[test]
+    fn token_hash_vectors_match_openssl() {
+        let key = b"ABCDEFGHIJKLMNOP";
+        assert_eq!(token_hash("tok", key, HashAlg::Sha1), "281b8af700c456068815a584c69c3b7692b81184");
+        assert_eq!(token_hash("tok", key, HashAlg::Sha256), "2e537d47f0f5f20249f6db235eff31e24ba77e967611962272811ede263c26d2");
+    }
+
+    #[test]
+    fn client_uuid_accepts_both_forms_only() {
+        let lox = "ac698236-d3e1-4114-9af52d6616c1b6bf";
+        assert_eq!(parse_client_uuid(lox).unwrap(), lox);
+        assert_eq!(parse_client_uuid("AC698236-D3E1-4114-9AF5-2D6616C1B6BF").unwrap(), lox);
+        for bad in ["", "loxprom", "ac698236d3e141149af52d6616c1b6bf", "ac698236-d3e1-4114-9af52d6616c1b6b/", "ac698236-d3e1-4114-9af52d6616c1b6é"] {
+            assert!(parse_client_uuid(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_tokens() {
+        let ll = |value: &str| parse_ll(&format!(r#"{{"LL":{{"control":"c","value":{value},"Code":"200"}}}}"#)).unwrap();
+        let t = parse_token(&ll(r#"{"token":"t","validUntil":5,"tokenRights":2}"#)).unwrap();
+        assert_eq!(t, Token { token: "t".into(), valid_until: 5 });
+        assert!(parse_token(&ll("{}")).is_err());
+        assert!(parse_token(&ll(r#"{"token":"t"}"#)).is_err());
     }
 
     #[test]
