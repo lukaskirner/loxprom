@@ -1,5 +1,9 @@
 use clap::Parser;
 
+use crate::auth::parse_client_uuid;
+
+pub const DEFAULT_CLIENT_UUID: &str = "ac698236-d3e1-4114-9af52d6616c1b6bf";
+
 /// Prometheus exporter for a Loxone Miniserver (Gen 2), fed by its WebSocket push events.
 ///
 /// The password is read from the LOXONE_PASSWORD environment variable only.
@@ -43,4 +47,23 @@ pub struct Config {
     #[arg(long, env = "LOXONE_STRUCTURE_POLL_SECS", default_value_t = 60,
           value_parser = clap::value_parser!(u64).range(1..))]
     pub structure_poll_secs: u64,
+
+    /// UUID identifying this client to the Miniserver. Give each exporter its own when
+    /// several connect to the same Miniserver.
+    #[arg(long, env = "LOXONE_CLIENT_UUID", default_value = DEFAULT_CLIENT_UUID, value_parser = parse_client_uuid)]
+    pub client_uuid: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_uuid_defaults_and_is_validated() {
+        let parse = |extra: &[&str]| Config::try_parse_from([&["loxprom", "--host", "h", "--user", "u"], extra].concat());
+        assert_eq!(parse(&[]).unwrap().client_uuid, DEFAULT_CLIENT_UUID);
+        let own = "11111111-2222-3333-4444555566667777";
+        assert_eq!(parse(&["--client-uuid", own]).unwrap().client_uuid, own);
+        assert!(parse(&["--client-uuid", "nope"]).is_err());
+    }
 }
